@@ -1,0 +1,17 @@
+# Build outputs
+build/
+*.o
+*.a
+*.so
+
+# Cloned/compiled demo backends & binaries
+demo/backends/
+demo/bench
+__pycache__/
+*.pyc
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+*.log

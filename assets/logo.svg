@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 200" width="640" height="200" role="img" aria-label="l4lb — High-Performance C++20 L4 Load Balancer">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="100%" stop-color="#111a33"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#a855f7"/>
+    </linearGradient>
+    <linearGradient id="lineTop" x1="0%" y1="50%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#22d3ee"/>
+    </linearGradient>
+    <linearGradient id="lineMid" x1="0%" y1="50%" x2="100%" y2="50%">
+      <stop offset="0%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#818cf8"/>
+    </linearGradient>
+    <linearGradient id="lineBot" x1="0%" y1="50%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#a855f7"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="4" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Card background -->
+  <rect x="2" y="2" width="636" height="196" rx="20" fill="url(#bg)" stroke="#243253" stroke-width="2"/>
+
+  <!-- Subtle background grid -->
+  <g stroke="#1c2745" stroke-width="1" opacity="0.55">
+    <line x1="0" y1="50" x2="640" y2="50"/>
+    <line x1="0" y1="100" x2="640" y2="100"/>
+    <line x1="0" y1="150" x2="640" y2="150"/>
+    <line x1="120" y1="0" x2="120" y2="200"/>
+    <line x1="240" y1="0" x2="240" y2="200"/>
+    <line x1="360" y1="0" x2="360" y2="200"/>
+    <line x1="480" y1="0" x2="480" y2="200"/>
+  </g>
+
+  <!-- Left icon: ingress -> diamond balancer -> 3 balanced backend nodes -->
+  <g transform="translate(36, 26)">
+    <!-- Incoming stream -->
+    <line x1="0" y1="74" x2="48" y2="74" stroke="#38bdf8" stroke-width="4" stroke-linecap="round"/>
+    <circle cx="8" cy="74" r="5" fill="#38bdf8" filter="url(#glow)"/>
+
+    <!-- Outgoing balanced lanes -->
+    <path d="M98,74 C122,74 128,28 156,28" fill="none" stroke="url(#lineTop)" stroke-width="3.5" stroke-linecap="round"/>
+    <path d="M98,74 L156,74" fill="none" stroke="url(#lineMid)" stroke-width="3.5" stroke-linecap="round"/>
+    <path d="M98,74 C122,74 128,120 156,120" fill="none" stroke="url(#lineBot)" stroke-width="3.5" stroke-linecap="round"/>
+
+    <!-- Central L4 balancer diamond -->
+    <polygon points="73,39 108,74 73,109 38,74" fill="#0f172a" stroke="url(#accent)" stroke-width="3.5" filter="url(#glow)"/>
+    <text x="73" y="80" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18" font-weight="700" fill="#e2e8f0">L4</text>
+
+    <!-- Backend nodes -->
+    <rect x="156" y="14" width="28" height="28" rx="7" fill="#0f172a" stroke="#22d3ee" stroke-width="2.5"/>
+    <circle cx="170" cy="28" r="4.5" fill="#22d3ee"/>
+
+    <rect x="156" y="60" width="28" height="28" rx="7" fill="#0f172a" stroke="#818cf8" stroke-width="2.5"/>
+    <circle cx="170" cy="74" r="4.5" fill="#818cf8"/>
+
+    <rect x="156" y="106" width="28" height="28" rx="7" fill="#0f172a" stroke="#c084fc" stroke-width="2.5"/>
+    <circle cx="170" cy="120" r="4.5" fill="#c084fc"/>
+  </g>
+
+  <!-- Wordmark -->
+  <text x="256" y="102" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="70" font-weight="800" letter-spacing="-2" fill="#f8fafc">l4<tspan fill="url(#accent)">lb</tspan></text>
+
+  <!-- Tagline -->
+  <text x="258" y="132" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="15.5" font-weight="500" fill="#94a3b8">High-Performance C++20 Layer 4 Load Balancer</text>
+
+  <!-- Feature pills -->
+  <g transform="translate(258, 148)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">
+    <rect x="0" y="0" width="68" height="22" rx="6" fill="#172554" stroke="#2563eb" stroke-width="1"/>
+    <text x="34" y="15" text-anchor="middle" fill="#93c5fd">epoll ET</text>
+
+    <rect x="76" y="0" width="90" height="22" rx="6" fill="#1e1b4b" stroke="#4f46e5" stroke-width="1"/>
+    <text x="121" y="15" text-anchor="middle" fill="#c7d2fe">SO_REUSEPORT</text>
+
+    <rect x="174" y="0" width="76" height="22" rx="6" fill="#2e1065" stroke="#7c3aed" stroke-width="1"/>
+    <text x="212" y="15" text-anchor="middle" fill="#ddd6fe">TCP / UDP</text>
+
+    <rect x="258" y="0" width="78" height="22" rx="6" fill="#083344" stroke="#0891b2" stroke-width="1"/>
+    <text x="297" y="15" text-anchor="middle" fill="#a5f3fc">TLS SNI</text>
+  </g>
+</svg>
