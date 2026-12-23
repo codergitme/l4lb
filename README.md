@@ -101,6 +101,16 @@ Running `python3 demo/run_demo.py`:
 
 > Looking for a beginner-friendly step-by-step guide (why use `l4lb`, how to set up backends, what `weight` means, and every parameter explained)? See the **[`l4lb` Runbook](runbook/run.md)**.
 
+### One-Command Quick Start (`l4lb.sh`)
+
+```bash
+./l4lb.sh up       # Build (if needed), start 3 demo backends + backup, start l4lb
+./l4lb.sh status   # Check l4lb, backends, and live /upstreams health
+./l4lb.sh reload   # Validate config and hot-reload (SIGHUP)
+./l4lb.sh test     # Run all 36 unit & integration tests
+./l4lb.sh down     # Gracefully stop l4lb and demo backends
+```
+
 ### Build & Test
 
 Requires **Linux**, **CMake ≥ 3.16**, and a **C++20 compiler** (tested with GCC 13.3).

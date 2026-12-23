@@ -10,6 +10,9 @@ demo/bench
 __pycache__/
 *.pyc
 
+# Runtime state (l4lb.sh)
+.run/
+
 # Editor / OS
 .vscode/
 .idea/
