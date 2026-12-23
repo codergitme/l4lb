@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="l4lb — High-Performance C++20 L4 Load Balancer" width="640" />
+  <img src="assets/logo-red.svg" alt="l4lb — High-Performance C++20 L4 Load Balancer" width="640" />
 </p>
 
 <p align="center">
@@ -244,7 +244,7 @@ When `admin_listen` is configured, `l4lb` serves an embedded HTTP/1.1 endpoint:
 ```text
 l4lb/
 ├── assets/
-│   └── logo.svg              # Custom SVG logo
+│   └── logo-red.svg          # Custom SVG logo (red & black)
 ├── config/
 │   └── example.conf          # Full-featured example configuration
 ├── demo/
