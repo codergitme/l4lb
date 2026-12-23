@@ -10,9 +10,9 @@ PID_FILE="$RUN_DIR/l4lb.pid"
 LOG_FILE="$RUN_DIR/l4lb.log"
 CONF_FILE_STATE="$RUN_DIR/l4lb.conf"
 BACKENDS_PID_FILE="$RUN_DIR/backends.pids"
-DEFAULT_CONF="$ROOT/demo/demo.conf"
+DEFAULT_CONF="$ROOT/config/example.conf"
 BACKEND_SCRIPT="$ROOT/demo/backend.py"
-ADMIN_URL="http://127.0.0.1:19090"
+ADMIN_URL="http://127.0.0.1:9090"
 
 mkdir -p "$RUN_DIR"
 
@@ -194,16 +194,19 @@ cmd_reload() {
 cmd_status() {
     local pid
     pid="$(read_pid "$PID_FILE" || true)"
+    local conf="$DEFAULT_CONF"
+    if [[ -f "$CONF_FILE_STATE" ]]; then
+        conf="$(cat "$CONF_FILE_STATE")"
+    fi
+
     if is_running "${pid:-}"; then
-        local conf="unknown"
-        [[ -f "$CONF_FILE_STATE" ]] && conf="$(cat "$CONF_FILE_STATE")"
         echo "l4lb:     RUNNING (pid $pid, config $conf)"
     else
         echo "l4lb:     STOPPED"
     fi
 
     if [[ -f "$BACKENDS_PID_FILE" ]]; then
-        echo "backends:"
+        echo "backends (local demo):"
         while IFS=: read -r name port bpid; do
             if is_running "${bpid:-}"; then
                 echo "  - $name (127.0.0.1:$port, pid $bpid) UP"
@@ -211,15 +214,22 @@ cmd_status() {
                 echo "  - $name (127.0.0.1:$port, pid $bpid) STOPPED"
             fi
         done < "$BACKENDS_PID_FILE"
-    else
-        echo "backends: NONE (managed)"
     fi
 
-    if command -v curl >/dev/null 2>&1 && curl -sf --max-time 1 "$ADMIN_URL/healthz" >/dev/null 2>&1; then
-        echo "admin:    OK ($ADMIN_URL/healthz)"
+    local admin_url="$ADMIN_URL"
+    if [[ -f "$conf" ]]; then
+        local detected
+        detected="$(awk '/^[[:space:]]*admin_listen[[:space:]]+/{gsub(/;/,"",$2); print $2; exit}' "$conf" || true)"
+        if [[ -n "$detected" ]]; then
+            admin_url="http://$detected"
+        fi
+    fi
+
+    if command -v curl >/dev/null 2>&1 && curl -sf --max-time 1 "$admin_url/healthz" >/dev/null 2>&1; then
+        echo "admin:    OK ($admin_url/healthz)"
         if command -v python3 >/dev/null 2>&1; then
             echo "upstreams:"
-            curl -sf --max-time 1 "$ADMIN_URL/upstreams" | python3 -m json.tool 2>/dev/null || true
+            curl -sf --max-time 1 "$admin_url/upstreams" | python3 -m json.tool 2>/dev/null || true
         fi
     fi
 }
@@ -246,36 +256,37 @@ cmd_help() {
     cat <<'EOF'
 Usage: ./l4lb.sh <command> [args]
 
-Quick Start:
-  up                    Build (if needed), start demo backends, and start l4lb
-  down                  Stop l4lb and managed demo backends
-
 Load Balancer:
+  up [config]           Build (if needed), validate config, start l4lb only, show status
+  down                  Gracefully stop l4lb only (does not touch remote backends)
   build                 Configure and build Release binary (build/l4lb)
-  start [config]        Validate config and start l4lb (default: demo/demo.conf)
+  start [config]        Validate config and start l4lb (default: config/example.conf)
   stop                  Gracefully stop l4lb (SIGTERM)
   restart [config]      Stop and start l4lb
   reload                Validate config and hot-reload l4lb (SIGHUP)
-  status                Show l4lb & backend status (+ admin /upstreams if live)
+  status                Show l4lb status (+ live admin /upstreams if reachable)
   logs                  Tail l4lb log file (.run/l4lb.log)
 
-Demo Backends:
+Local Demo Backends (optional, for testing on one machine):
   backends start        Start 3 weighted demo backends + 1 backup (19001-19004)
-  backends stop         Stop managed demo backends
+  backends stop         Stop managed local demo backends
 
 Verification:
   test                  Run unit & integration test suite (ctest)
   demo                  Run automated weighted RR & failover demo
 
 Examples:
-  ./l4lb.sh up
-  echo "HELLO" | nc -w 1 127.0.0.1 18080
+  # Production / remote backends (configure IPs in your .conf first):
+  ./l4lb.sh up /path/to/l4lb.conf
+  ./l4lb.sh reload
   ./l4lb.sh status
   ./l4lb.sh down
 
-  ./l4lb.sh start config/example.conf
-  ./l4lb.sh reload
-  ./l4lb.sh stop
+  # Local demo with simulated backends on the same machine:
+  ./l4lb.sh backends start
+  ./l4lb.sh up demo/demo.conf
+  ./l4lb.sh down
+  ./l4lb.sh backends stop
 EOF
 }
 
@@ -294,14 +305,12 @@ main() {
         demo)       cmd_demo ;;
         up)
             ensure_built
-            cmd_backends_start
             cmd_start "${1:-$DEFAULT_CONF}"
             echo ""
             cmd_status
             ;;
         down)
             cmd_stop
-            cmd_backends_stop
             ;;
         backends)
             local sub="${1:-help}"

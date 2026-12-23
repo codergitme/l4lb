@@ -80,18 +80,21 @@ The repo includes a lightweight test backend at [`demo/backend.py`](../demo/back
 
 **Easiest way (using [`l4lb.sh`](../l4lb.sh)):**
 ```bash
-# Builds (if needed), starts 3 weighted backends + 1 backup (19001-19004),
-# validates config, starts l4lb on 127.0.0.1:18080, and prints live status
-./l4lb.sh up
+# 1. Start local demo backends (3 weighted + 1 backup on 19001-19004)
+./l4lb.sh backends start
 
-# Send a few requests and watch them distribute
+# 2. Build (if needed), validate config, and start ONLY the load balancer
+./l4lb.sh up demo/demo.conf
+
+# 3. Send a few requests and watch them distribute
 for i in $(seq 1 9); do
   echo "HELLO" | nc -w 1 127.0.0.1 18080
 done
 
-# Inspect live health or stop everything cleanly
+# 4. Inspect live health or stop cleanly
 ./l4lb.sh status
-./l4lb.sh down
+./l4lb.sh down            # stops l4lb only
+./l4lb.sh backends stop   # stops local demo backends
 ```
 
 **Manual way (separate commands):**
