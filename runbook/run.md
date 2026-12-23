@@ -78,29 +78,38 @@ A **backend** is any TCP or UDP server listening on an IP:port that `l4lb` forwa
 
 The repo includes a lightweight test backend at [`demo/backend.py`](../demo/backend.py) that replies with its name, port, and request count (and answers `PING\r\n` health checks with `PONG\r\n`).
 
-Start 3 primary backends + 1 backup in separate terminals (or with `&`):
+**Easiest way (using [`l4lb.sh`](../l4lb.sh)):**
 ```bash
+# Builds (if needed), starts 3 weighted backends + 1 backup (19001-19004),
+# validates config, starts l4lb on 127.0.0.1:18080, and prints live status
+./l4lb.sh up
+
+# Send a few requests and watch them distribute
+for i in $(seq 1 9); do
+  echo "HELLO" | nc -w 1 127.0.0.1 18080
+done
+
+# Inspect live health or stop everything cleanly
+./l4lb.sh status
+./l4lb.sh down
+```
+
+**Manual way (separate commands):**
+```bash
+# Start 3 primary backends + 1 backup
 python3 demo/backend.py --name backend-1 --port 19001 &
 python3 demo/backend.py --name backend-2 --port 19002 &
 python3 demo/backend.py --name backend-3 --port 19003 &
 python3 demo/backend.py --name backup-1  --port 19004 &
-```
 
-Start `l4lb` in front of them:
-```bash
+# Start l4lb in front of them
 ./build/l4lb -c demo/demo.conf
-```
-
-Send a few requests and watch them distribute:
-```bash
-for i in $(seq 1 9); do
-  echo "HELLO" | nc -w 1 127.0.0.1 18080
-done
 ```
 
 Or run the automated demo (tests weights, failover, backup fallback, and admin API):
 ```bash
-python3 demo/run_demo.py
+./l4lb.sh demo
+# (or: python3 demo/run_demo.py)
 ```
 
 ### Option B: Standard Real-World HTTP Backend (`traefik/whoami`)
@@ -290,6 +299,17 @@ If every primary backend is unavailable, traffic automatically falls back to ser
 
 ## 9. Running, Reloading & Stopping
 
+### Using `l4lb.sh` (recommended)
+```bash
+./l4lb.sh start /path/to/l4lb.conf   # Validate config (-t) and start in background
+./l4lb.sh status                     # Show PIDs and live /upstreams health
+./l4lb.sh logs                       # Tail .run/l4lb.log
+./l4lb.sh reload                     # Validate config and hot-reload (SIGHUP)
+./l4lb.sh restart /path/to/l4lb.conf # Stop and start
+./l4lb.sh stop                       # Graceful shutdown (SIGTERM)
+```
+
+### Direct binary & signals
 ```bash
 # 1. Always validate config before starting or reloading
 ./build/l4lb -t -c /path/to/l4lb.conf

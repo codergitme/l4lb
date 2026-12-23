@@ -265,7 +265,10 @@ l4lb/
 │   ├── bench.go              # Concurrent Go load generator
 │   └── run_100k_bench.sh     # 100k keep-alive + 10k new-conn benchmark script
 ├── include/l4lb/             # Public C++20 headers (12 modules)
+├── runbook/
+│   └── run.md                # Beginner-friendly setup, weight & tuning guide
 ├── src/                      # Core implementation (13 .cpp files)
 ├── tests/                    # Zero-dependency unit & integration suite (36 tests)
-└── CMakeLists.txt
+├── CMakeLists.txt
+└── l4lb.sh                   # One-command build, backend & lifecycle helper
 ```
