@@ -99,6 +99,8 @@ Running `python3 demo/run_demo.py`:
 
 ## Quick Start
 
+> Looking for a beginner-friendly step-by-step guide (why use `l4lb`, how to set up backends, what `weight` means, and every parameter explained)? See the **[`l4lb` Runbook](runbook/run.md)**.
+
 ### Build & Test
 
 Requires **Linux**, **CMake ≥ 3.16**, and a **C++20 compiler** (tested with GCC 13.3).
