@@ -75,17 +75,27 @@ flowchart LR
 
 Tested on Linux (4 CPU cores, Release build `-O2 -Wall -Wextra -Wpedantic`) with `l4lb` (`worker_processes auto;`) in front of **3 real [`traefik/whoami`](https://github.com/traefik/whoami) backends** — the standard Go backend used to test nginx, Traefik, and HAProxy load balancers.
 
-### 100,000 Requests — `l4lb` → 3× `traefik/whoami` (`round_robin`)
+### 100,000 Requests — Direct Baseline vs `l4lb` → 3× `traefik/whoami` (`round_robin`)
 
-| Benchmark | Requests | Concurrency | Succeeded | Failed | Throughput | p50 | p95 | p99 | Distribution |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| **Keep-Alive** | **100,000** | 64 | **100,000** | **0** | **9,057.8 req/s** | 5.36 ms | 18.49 ms | 25.50 ms | `34.4% / 32.0% / 33.6%` |
-| **New TCP Conn** | **10,000** | 32 | **10,000** | **0** | **4,573.4 req/s** | 6.19 ms | 14.41 ms | 20.62 ms | **`33.3% / 33.3% / 33.3%`** (`3333 : 3334 : 3333`) |
+**Keep-Alive (100,000 requests, concurrency=64)**
 
-Admin `/stats` after both runs confirmed:
-- `connections_total`: `10076`, `active_connections`: **`0`** (zero leaked sockets), `errors_total`: **`0`**
-- `bytes_in`: `10.75 MB`, `bytes_out`: `36.90 MB`
-- Per-backend TCP connections: **`3359 : 3359 : 3358`** (average backend connect latency **`~0.38 ms`**)
+| Target | Succeeded | Failed | Elapsed | Throughput | min | p50 | p95 | p99 | max | Distribution |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| Direct → `whoami-1` | 100,000 | 0 | 12.227s | 8,178.4 req/s | 0.15 ms | 3.94 ms | 24.83 ms | 36.76 ms | 88.00 ms | `100.0%` |
+| **Via `l4lb` → 3× `whoami`** | **100,000** | **0** | **10.813s** | **9,248.2 req/s** | 0.20 ms | 5.20 ms | **18.32 ms** | **25.33 ms** | **58.70 ms** | `33.8% / 32.5% / 33.7%` |
+
+**New TCP Connections (10,000 requests, `Connection: close`, concurrency=32)**
+
+| Target | Succeeded | Failed | Elapsed | Throughput | min | p50 | p95 | p99 | max | Distribution |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| Direct → `whoami-1` | 10,000 | 0 | 1.638s | 6,103.3 req/s | 0.30 ms | 4.64 ms | 11.11 ms | 16.10 ms | 31.39 ms | `100.0%` |
+| **Via `l4lb` → 3× `whoami`** | **10,000** | **0** | **1.991s** | **5,022.3 req/s** | 0.58 ms | 5.65 ms | 12.96 ms | 18.05 ms | 33.22 ms | **`33.3% / 33.3% / 33.3%`** (`3333 : 3333 : 3334`) |
+
+Admin `/stats` & Prometheus `/metrics` after both runs confirmed:
+- `l4lb_connections_total`: `10095`, `l4lb_active_connections`: **`0`** (zero leaked sockets), `l4lb_errors_total`: **`0`**
+- `l4lb_bytes_in_total`: `10,750,000` (10.75 MB), `l4lb_bytes_out_total`: `36,900,000` (36.90 MB)
+- Per-backend TCP connections: **`3365 : 3365 : 3365`** (`0` failures, `0` connect errors, average backend connect latency **`0.419 ms / 0.440 ms / 0.436 ms`**)
+- Gains vs pre-hardening build: **+2.1%** keep-alive throughput (`9,057.8 → 9,248.2 req/s`), **+9.8%** new-conn throughput (`4,573.4 → 5,022.3 req/s`), new-conn p99 **`20.62 → 18.05 ms`** (`−12.5%`).
 
 ### Weighted Smoothness & Failover Demo (`5:3:1` + `backup`)
 
