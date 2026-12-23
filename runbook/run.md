@@ -63,6 +63,22 @@ ctest --test-dir build --output-on-failure
 ./build/l4lb -t -c config/example.conf
 ```
 
+### Quick Setup (recommended)
+
+After cloning, create your own config file inside `config/` (for example `config/todo_app.conf`) following the exact format shown in [`config/example.conf`](../config/example.conf), then run:
+
+```bash
+git clone https://github.com/codergitme/l4lb.git
+cd l4lb
+
+# 1. Create your config using config/example.conf as the template/format reference
+cp config/example.conf config/todo_app.conf
+# Edit config/todo_app.conf with your backend IPs, ports, weights, and listen port
+
+# 2. Start l4lb (builds automatically if build/l4lb does not exist; reuses existing build otherwise)
+./l4lb.sh up config/todo_app.conf
+```
+
 *(Optional)* Install globally:
 ```bash
 sudo install -m 0755 build/l4lb /usr/local/bin/l4lb

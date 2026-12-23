@@ -36,9 +36,30 @@ cmd_build() {
 }
 
 ensure_built() {
-    if [[ ! -x "$BIN" ]]; then
+    if [[ -x "$BIN" ]]; then
+        echo "[l4lb] Using existing build: $BIN"
+    else
         cmd_build
     fi
+}
+
+resolve_config() {
+    local input="${1:-$DEFAULT_CONF}"
+    if [[ -f "$input" ]]; then
+        echo "$input"
+        return 0
+    fi
+    if [[ -f "$ROOT/$input" ]]; then
+        echo "$ROOT/$input"
+        return 0
+    fi
+    if [[ -f "$ROOT/config/$input" ]]; then
+        echo "$ROOT/config/$input"
+        return 0
+    fi
+    echo "[l4lb] Error: config file not found: $input" >&2
+    echo "[l4lb] Hint: create config/<your_app>.conf using config/example.conf as a reference." >&2
+    exit 1
 }
 
 cmd_backends_start() {
@@ -115,11 +136,8 @@ cmd_backends_stop() {
 }
 
 cmd_start() {
-    local conf="${1:-$DEFAULT_CONF}"
-    if [[ ! -f "$conf" ]]; then
-        echo "[l4lb] Error: config file not found: $conf" >&2
-        exit 1
-    fi
+    local conf
+    conf="$(resolve_config "${1:-$DEFAULT_CONF}")"
 
     local existing_pid
     existing_pid="$(read_pid "$PID_FILE" || true)"
@@ -276,8 +294,8 @@ Verification:
   demo                  Run automated weighted RR & failover demo
 
 Examples:
-  # Production / remote backends (configure IPs in your .conf first):
-  ./l4lb.sh up /path/to/l4lb.conf
+  # Production / remote backends (create config/<app>.conf from config/example.conf):
+  ./l4lb.sh up config/todo_app.conf
   ./l4lb.sh reload
   ./l4lb.sh status
   ./l4lb.sh down
@@ -304,7 +322,6 @@ main() {
         test)       cmd_test ;;
         demo)       cmd_demo ;;
         up)
-            ensure_built
             cmd_start "${1:-$DEFAULT_CONF}"
             echo ""
             cmd_status

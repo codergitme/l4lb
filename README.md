@@ -103,12 +103,14 @@ Running `python3 demo/run_demo.py`:
 
 ### One-Command Quick Start (`l4lb.sh`)
 
+After cloning, create your own config inside `config/` (for example `config/todo_app.conf`) following the format in [`config/example.conf`](config/example.conf), then run:
+
 ```bash
-./l4lb.sh up [config]  # Build (if needed), validate config, and start only l4lb
-./l4lb.sh status       # Check l4lb status and live /upstreams health
-./l4lb.sh reload       # Validate config and hot-reload (SIGHUP)
-./l4lb.sh test         # Run all 36 unit & integration tests
-./l4lb.sh down         # Gracefully stop l4lb
+./l4lb.sh up config/todo_app.conf  # Builds if needed (reuses existing build), validates config & starts l4lb
+./l4lb.sh status                    # Check l4lb status and live /upstreams health
+./l4lb.sh reload                    # Validate config and hot-reload (SIGHUP)
+./l4lb.sh test                      # Run all 36 unit & integration tests
+./l4lb.sh down                      # Gracefully stop l4lb
 ```
 
 ### Build & Test
