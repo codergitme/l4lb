@@ -14,13 +14,16 @@
 #include <chrono>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace l4lb {
 
 namespace {
 
+constexpr std::size_t kMaxConcurrentClients = 32;
 constexpr std::size_t kMaxRequestHeaderLen = 16384;
 constexpr int kClientIoTimeoutMs = 2000;
+constexpr int kPollIdleMs = 50;
 
 bool set_nonblocking(int fd) noexcept {
     int flags = ::fcntl(fd, F_GETFL, 0);
@@ -46,6 +49,8 @@ std::string format_http_response(int status_code, const char* reason,
     oss << "HTTP/1.1 " << status_code << ' ' << reason << "\r\n"
         << "Content-Type: " << content_type << "\r\n"
         << "Content-Length: " << body.size() << "\r\n"
+        << "X-Content-Type-Options: nosniff\r\n"
+        << "Cache-Control: no-store\r\n"
         << "Connection: close\r\n"
         << "\r\n";
     if (include_body) {
@@ -63,43 +68,9 @@ int remaining_ms(SteadyClock::time_point deadline) noexcept {
     return static_cast<int>(std::max<int64_t>(1, ms));
 }
 
-bool write_all_until(int fd, const char* data, std::size_t len,
-                     SteadyClock::time_point deadline) {
-    std::size_t written = 0;
-    while (written < len) {
-        const ssize_t n = ::send(fd, data + written, len - written, MSG_NOSIGNAL);
-        if (n > 0) {
-            written += static_cast<std::size_t>(n);
-            continue;
-        }
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            const int timeout_ms = remaining_ms(deadline);
-            if (timeout_ms <= 0) {
-                return false;
-            }
-            pollfd pfd{fd, POLLOUT, 0};
-            const int rc = ::poll(&pfd, 1, timeout_ms);
-            if (rc < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                return false;
-            }
-            if (rc == 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-                return false;
-            }
-            continue;
-        }
-        return false;
-    }
-    return true;
-}
-
 // Synchronizes live backend health states from UpstreamRegistry into MetricsRegistry
-// so /stats and /metrics always match /upstreams.
+// using read-only availability checks so /stats and /metrics scraping never consumes
+// passive recovery probe slots.
 void sync_backend_states(MetricsRegistry* metrics, const UpstreamRegistry* upstreams) {
     if (!metrics || !upstreams) {
         return;
@@ -121,7 +92,7 @@ void sync_backend_states(MetricsRegistry* metrics, const UpstreamRegistry* upstr
             } else if (!backend->administratively_down &&
                        backend->active_healthy.load(std::memory_order_acquire) &&
                        h == BackendHealth::Up) {
-                if (backend->is_available(now)) {
+                if (backend->is_available_readonly(now)) {
                     code = 1;  // UP
                 } else if (backend->max_conns > 0 &&
                            backend->active_conns.load(std::memory_order_relaxed) >=
@@ -133,6 +104,83 @@ void sync_backend_states(MetricsRegistry* metrics, const UpstreamRegistry* upstr
             bm->healthy.store(code, std::memory_order_release);
         }
     }
+}
+
+bool parse_request_target(const std::string& req, std::string& method, std::string& path) {
+    const std::size_t line_end = req.find("\r\n");
+    const std::size_t alt_end = req.find('\n');
+    const std::size_t end_pos =
+        (line_end != std::string::npos) ? line_end : alt_end;
+    const std::string request_line =
+        (end_pos != std::string::npos) ? req.substr(0, end_pos) : req;
+
+    std::istringstream iss(request_line);
+    std::string target;
+    std::string version;
+    std::string extra;
+    if (!(iss >> method >> target >> version) || (iss >> extra)) {
+        return false;
+    }
+    if (target.empty() || target[0] != '/') {
+        return false;
+    }
+    for (unsigned char c : target) {
+        if (c < 0x21 || c == 0x7f) {
+            return false;
+        }
+    }
+    if (version != "HTTP/1.1" && version != "HTTP/1.0") {
+        return false;
+    }
+    path = std::move(target);
+    const std::size_t qpos = path.find('?');
+    if (qpos != std::string::npos) {
+        path.resize(qpos);
+    }
+    return true;
+}
+
+bool has_complete_headers(const std::string& req) noexcept {
+    return req.find("\r\n\r\n") != std::string::npos ||
+           req.find("\n\n") != std::string::npos;
+}
+
+struct AdminClientConn {
+    int fd = -1;
+    SteadyClock::time_point deadline;
+    std::string req;
+    std::string resp;
+    std::size_t resp_offset = 0;
+    bool writing = false;
+};
+
+void close_conn(AdminClientConn& c) noexcept {
+    if (c.fd >= 0) {
+        ::close(c.fd);
+        c.fd = -1;
+    }
+}
+
+// Attempts to drain conn.resp non-blockingly. Returns true when connection should be closed.
+bool try_write_conn(AdminClientConn& c) {
+    while (c.resp_offset < c.resp.size()) {
+        const ssize_t n = ::send(c.fd,
+                                 c.resp.data() + c.resp_offset,
+                                 c.resp.size() - c.resp_offset,
+                                 MSG_NOSIGNAL);
+        if (n > 0) {
+            c.resp_offset += static_cast<std::size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return false;
+        }
+        return true;  // fatal write error
+    }
+    return true;  // finished sending full response
 }
 
 }  // namespace
@@ -225,14 +273,82 @@ void AdminServer::update_upstreams(std::shared_ptr<UpstreamRegistry> upstreams) 
 }
 
 void AdminServer::serve_loop() {
+    std::vector<AdminClientConn> clients;
+    clients.reserve(kMaxConcurrentClients);
+    std::vector<pollfd> pfds;
+    pfds.reserve(1 + kMaxConcurrentClients);
+
+    auto process_readable = [&](AdminClientConn& c) -> bool {
+        char buf[1024];
+        while (true) {
+            const std::size_t remaining = kMaxRequestHeaderLen - c.req.size();
+            if (remaining == 0) {
+                c.resp = format_http_response(
+                    431, "Request Header Fields Too Large", "text/plain; charset=utf-8",
+                    "request header fields too large\n", true);
+                c.resp_offset = 0;
+                c.writing = true;
+                return try_write_conn(c);
+            }
+
+            const std::size_t to_read = remaining < sizeof(buf) ? remaining : sizeof(buf);
+            const ssize_t n = ::recv(c.fd, buf, to_read, 0);
+            if (n > 0) {
+                c.req.append(buf, static_cast<std::size_t>(n));
+                if (has_complete_headers(c.req)) {
+                    std::string method;
+                    std::string path;
+                    if (!parse_request_target(c.req, method, path)) {
+                        c.resp = format_http_response(
+                            400, "Bad Request", "text/plain; charset=utf-8",
+                            "bad request\n", true);
+                    } else {
+                        c.resp = build_response(method, path);
+                    }
+                    c.resp_offset = 0;
+                    c.writing = true;
+                    return try_write_conn(c);
+                }
+                continue;
+            }
+            if (n == 0) {
+                return true;  // client closed before sending complete headers
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return false;
+            }
+            return true;  // fatal recv error
+        }
+    };
+
     while (running_.load(std::memory_order_acquire)) {
         const int lfd = listen_fd_.load(std::memory_order_acquire);
         if (lfd < 0) {
             break;
         }
 
-        pollfd pfd{lfd, POLLIN, 0};
-        const int rc = ::poll(&pfd, 1, 50);
+        int timeout_ms = kPollIdleMs;
+
+        pfds.clear();
+        const bool accept_enabled = (clients.size() < kMaxConcurrentClients);
+        if (accept_enabled) {
+            pfds.push_back(pollfd{lfd, POLLIN, 0});
+        }
+        const std::size_t client_start = pfds.size();
+
+        for (const auto& c : clients) {
+            const short events = c.writing ? POLLOUT : POLLIN;
+            pfds.push_back(pollfd{c.fd, events, 0});
+            const int rem = remaining_ms(c.deadline);
+            if (rem < timeout_ms) {
+                timeout_ms = rem;
+            }
+        }
+
+        const int rc = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), timeout_ms);
         if (rc < 0) {
             if (errno == EINTR) {
                 continue;
@@ -240,128 +356,71 @@ void AdminServer::serve_loop() {
             log_error("admin", "poll() failed: " + std::string(std::strerror(errno)));
             break;
         }
-        if (rc == 0 || (pfd.revents & POLLIN) == 0) {
-            continue;
+
+        const auto after_poll = SteadyClock::now();
+
+        // Service active client connections.
+        for (std::size_t i = 0; i < clients.size(); ++i) {
+            auto& c = clients[i];
+            const short revents = pfds[client_start + i].revents;
+
+            bool close_it = false;
+            if (after_poll >= c.deadline) {
+                close_it = true;
+            } else if ((revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 &&
+                       (c.writing || (revents & POLLIN) == 0)) {
+                close_it = true;
+            } else if (!c.writing && (revents & POLLIN) != 0) {
+                close_it = process_readable(c);
+            } else if (c.writing && (revents & POLLOUT) != 0) {
+                close_it = try_write_conn(c);
+            }
+
+            if (close_it) {
+                close_conn(c);
+            }
         }
 
-        while (running_.load(std::memory_order_acquire)) {
-            sockaddr_storage cli{};
-            socklen_t cli_len = sizeof(cli);
-            const int cfd = ::accept(lfd, reinterpret_cast<sockaddr*>(&cli), &cli_len);
-            if (cfd < 0) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        // Remove closed connections.
+        std::erase_if(clients, [](const AdminClientConn& c) { return c.fd < 0; });
+
+        // Accept new connections up to kMaxConcurrentClients.
+        if (accept_enabled && (pfds[0].revents & POLLIN) != 0) {
+            while (running_.load(std::memory_order_acquire) &&
+                   clients.size() < kMaxConcurrentClients) {
+                sockaddr_storage cli{};
+                socklen_t cli_len = sizeof(cli);
+                const int cfd = ::accept(lfd, reinterpret_cast<sockaddr*>(&cli), &cli_len);
+                if (cfd < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        break;
+                    }
+                    if (errno == EINTR) {
+                        continue;
+                    }
                     break;
                 }
-                if (errno == EINTR) {
-                    continue;
+                set_cloexec(cfd);
+                set_nonblocking(cfd);
+
+                AdminClientConn conn;
+                conn.fd = cfd;
+                conn.deadline = SteadyClock::now() + std::chrono::milliseconds(kClientIoTimeoutMs);
+                conn.req.reserve(512);
+
+                // Opportunistic immediate read/write saves a poll round-trip for fast clients.
+                if (process_readable(conn)) {
+                    close_conn(conn);
+                } else {
+                    clients.push_back(std::move(conn));
                 }
-                break;
             }
-            set_cloexec(cfd);
-            set_nonblocking(cfd);
-            handle_client(cfd);
-            ::close(cfd);
         }
     }
-}
 
-void AdminServer::handle_client(int client_fd) {
-    const auto deadline = SteadyClock::now() + std::chrono::milliseconds(kClientIoTimeoutMs);
-
-    std::string req;
-    req.reserve(512);
-    char buf[1024];
-    bool headers_complete = false;
-    bool headers_too_large = false;
-
-    while (true) {
-        const std::size_t remaining = kMaxRequestHeaderLen - req.size();
-        if (remaining == 0) {
-            headers_too_large = true;
-            break;
-        }
-        const std::size_t to_read = remaining < sizeof(buf) ? remaining : sizeof(buf);
-        const ssize_t n = ::recv(client_fd, buf, to_read, 0);
-        if (n > 0) {
-            req.append(buf, static_cast<std::size_t>(n));
-            if (req.find("\r\n\r\n") != std::string::npos ||
-                req.find("\n\n") != std::string::npos) {
-                headers_complete = true;
-                break;
-            }
-            continue;
-        }
-        if (n == 0) {
-            break;
-        }
-        if (errno == EINTR) {
-            continue;
-        }
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            const int timeout_ms = remaining_ms(deadline);
-            if (timeout_ms <= 0) {
-                break;
-            }
-            pollfd pfd{client_fd, POLLIN, 0};
-            const int rc = ::poll(&pfd, 1, timeout_ms);
-            if (rc < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                break;
-            }
-            if (rc == 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-                break;
-            }
-            continue;
-        }
-        break;
+    for (auto& c : clients) {
+        close_conn(c);
     }
-
-    if (headers_too_large) {
-        const std::string resp = format_http_response(
-            431, "Request Header Fields Too Large", "text/plain; charset=utf-8",
-            "request header fields too large\n", true);
-        write_all_until(client_fd, resp.data(), resp.size(), deadline);
-        return;
-    }
-
-    if (req.empty() || !headers_complete) {
-        if (!req.empty()) {
-            const std::string resp = format_http_response(
-                408, "Request Timeout", "text/plain; charset=utf-8",
-                "request timeout\n", true);
-            write_all_until(client_fd, resp.data(), resp.size(), deadline);
-        }
-        return;
-    }
-
-    const std::size_t line_end = req.find("\r\n");
-    const std::size_t alt_end = req.find('\n');
-    const std::size_t end_pos =
-        (line_end != std::string::npos) ? line_end : alt_end;
-    const std::string request_line =
-        (end_pos != std::string::npos) ? req.substr(0, end_pos) : req;
-
-    std::istringstream iss(request_line);
-    std::string method;
-    std::string target;
-    if (!(iss >> method >> target) || target.empty() || target[0] != '/') {
-        const std::string resp = format_http_response(
-            400, "Bad Request", "text/plain; charset=utf-8", "bad request\n", true);
-        write_all_until(client_fd, resp.data(), resp.size(), deadline);
-        return;
-    }
-
-    // Strip query string if present.
-    std::string path = target;
-    const std::size_t qpos = path.find('?');
-    if (qpos != std::string::npos) {
-        path.resize(qpos);
-    }
-
-    const std::string resp = build_response(method, path);
-    write_all_until(client_fd, resp.data(), resp.size(), deadline);
 }
 
 std::string AdminServer::build_response(const std::string& method, const std::string& path) {

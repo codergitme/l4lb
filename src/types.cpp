@@ -157,6 +157,11 @@ Result<Endpoint> Endpoint::parse(std::string_view spec) {
         if (host_part.empty()) {
             return Error("empty host in endpoint '" + std::string(spec) + "'");
         }
+        auto ip6 = IpAddress::parse(host_part);
+        if (!ip6 || !ip6->is_ipv6()) {
+            return Error("invalid IPv6 address '" + std::string(host_part) +
+                         "' in endpoint '" + std::string(spec) + "'");
+        }
         if (close_bracket + 1 >= spec.size() || spec[close_bracket + 1] != ':') {
             return Error("expected ':port' after ']' in endpoint '" + std::string(spec) + "'");
         }

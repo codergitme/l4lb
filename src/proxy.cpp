@@ -13,6 +13,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstring>
+#include <list>
 #include <thread>
 
 namespace l4lb {
@@ -36,6 +37,52 @@ constexpr int kMaxConnectAttemptsCap = 16;
 constexpr int kListenBacklog = 4096;
 
 std::atomic<int64_t> g_last_emfile_log_ns{0};
+
+struct WorkerExtra {
+    std::list<std::string> udp_lru;
+    std::unordered_map<std::string, std::list<std::string>::iterator> udp_lru_pos;
+    std::atomic<bool> accept_retry_needed{false};
+
+    void lru_touch(const std::string& key) {
+        auto it = udp_lru_pos.find(key);
+        if (it != udp_lru_pos.end()) {
+            udp_lru.splice(udp_lru.end(), udp_lru, it->second);
+        } else {
+            udp_lru.push_back(key);
+            udp_lru_pos[key] = std::prev(udp_lru.end());
+        }
+    }
+
+    void lru_erase(const std::string& key) {
+        auto it = udp_lru_pos.find(key);
+        if (it != udp_lru_pos.end()) {
+            udp_lru.erase(it->second);
+            udp_lru_pos.erase(it);
+        }
+    }
+
+    void lru_clear() {
+        udp_lru.clear();
+        udp_lru_pos.clear();
+    }
+};
+
+std::mutex g_worker_extra_mu;
+std::unordered_map<const Worker*, std::unique_ptr<WorkerExtra>> g_worker_extra;
+
+WorkerExtra& get_worker_extra(const Worker* w) {
+    std::lock_guard<std::mutex> lock(g_worker_extra_mu);
+    auto& ptr = g_worker_extra[w];
+    if (!ptr) {
+        ptr = std::make_unique<WorkerExtra>();
+    }
+    return *ptr;
+}
+
+void erase_worker_extra(const Worker* w) {
+    std::lock_guard<std::mutex> lock(g_worker_extra_mu);
+    g_worker_extra.erase(w);
+}
 
 void log_emfile_throttled(int err) {
     const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -326,6 +373,7 @@ void Worker::stop() {
     }
     udp_sessions_.clear();
     udp_by_upstream_fd_.clear();
+    erase_worker_extra(this);
 
     for (auto& lr : listeners_) {
         if (lr && lr->listen_fd >= 0) {
@@ -378,6 +426,7 @@ void Worker::on_tcp_accept(ListenerRuntime* lr) {
             }
             if (errno == EMFILE || errno == ENFILE) {
                 log_emfile_throttled(errno);
+                get_worker_extra(this).accept_retry_needed.store(true, std::memory_order_release);
                 std::this_thread::yield();
                 break;
             }
@@ -417,8 +466,8 @@ void Worker::start_tcp_session(ListenerRuntime* lr, int client_fd,
                                const Endpoint& client_ep, const Endpoint& local_ep) {
     IpAddress client_ip = IpAddress::parse(client_ep.host).value_or(IpAddress{});
 
-    // ACL enforcement
-    if (!lr->acl.empty() && !lr->acl.is_allowed(client_ip)) {
+    // ACL enforcement (fail closed on invalid client IP)
+    if (!lr->acl.empty() && (!client_ip.valid() || !lr->acl.is_allowed(client_ip))) {
         lr->metrics->acl_denied.fetch_add(1, std::memory_order_relaxed);
         metrics_->acl_denied_total.fetch_add(1, std::memory_order_relaxed);
         log_debug("proxy", "ACL denied connection from " + client_ep.to_string());
@@ -544,8 +593,15 @@ void Worker::connect_upstream(std::shared_ptr<TcpConn> conn, const std::string& 
     }
 
     auto pool = upstreams_ ? upstreams_->get_pool(upstream_name) : nullptr;
-    auto lb_it = balancers_ ? balancers_->find(upstream_name) : balancers_->end();
-    if (!pool || !balancers_ || lb_it == balancers_->end() || !lb_it->second) {
+    if (!pool || !balancers_) {
+        log_warn("proxy", "Upstream pool not found: " + upstream_name);
+        conn->lr->metrics->upstream_errors.fetch_add(1, std::memory_order_relaxed);
+        metrics_->errors_total.fetch_add(1, std::memory_order_relaxed);
+        close_tcp_conn(conn);
+        return;
+    }
+    auto lb_it = balancers_->find(upstream_name);
+    if (lb_it == balancers_->end() || !lb_it->second) {
         log_warn("proxy", "Upstream pool not found: " + upstream_name);
         conn->lr->metrics->upstream_errors.fetch_add(1, std::memory_order_relaxed);
         metrics_->errors_total.fetch_add(1, std::memory_order_relaxed);
@@ -613,6 +669,13 @@ void Worker::connect_upstream(std::shared_ptr<TcpConn> conn, const std::string& 
 
         int ufd = ::socket(ss.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         if (ufd < 0) {
+            if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS) {
+                log_emfile_throttled(errno);
+                conn->lr->metrics->upstream_errors.fetch_add(1, std::memory_order_relaxed);
+                metrics_->errors_total.fetch_add(1, std::memory_order_relaxed);
+                close_tcp_conn(conn);
+                return;
+            }
             backend->record_failure(ctx.now);
             continue;
         }
@@ -1147,7 +1210,8 @@ void Worker::close_tcp_conn(std::shared_ptr<TcpConn> conn) {
 // UDP proxy
 // ---------------------------------------------------------------------------
 void Worker::on_udp_client_readable(ListenerRuntime* lr) {
-    std::vector<uint8_t> buf(kUdpDatagramBufSize);
+    thread_local std::vector<uint8_t> buf(kUdpDatagramBufSize);
+    auto& extra = get_worker_extra(this);
 
     while (true) {
         sockaddr_storage client_ss{};
@@ -1169,7 +1233,7 @@ void Worker::on_udp_client_readable(ListenerRuntime* lr) {
             reinterpret_cast<const sockaddr*>(&client_ss), client_len);
         IpAddress client_ip = IpAddress::parse(client_ep.host).value_or(IpAddress{});
 
-        if (!lr->acl.empty() && !lr->acl.is_allowed(client_ip)) {
+        if (!lr->acl.empty() && (!client_ip.valid() || !lr->acl.is_allowed(client_ip))) {
             lr->metrics->acl_denied.fetch_add(1, std::memory_order_relaxed);
             metrics_->acl_denied_total.fetch_add(1, std::memory_order_relaxed);
             continue;
@@ -1181,22 +1245,24 @@ void Worker::on_udp_client_readable(ListenerRuntime* lr) {
         auto it = udp_sessions_.find(key);
         if (it != udp_sessions_.end()) {
             sess = it->second;
+            extra.lru_touch(key);
         } else {
             const std::size_t max_udp_sessions =
                 lr->config.limits.udp_session_limit > 0
                     ? static_cast<std::size_t>(lr->config.limits.udp_session_limit)
                     : std::max<std::size_t>(config_.global.max_connections, 4096);
-            if (udp_sessions_.size() >= max_udp_sessions && !udp_sessions_.empty()) {
-                // Evict the oldest idle UDP session to bound memory under floods.
-                auto oldest_it = udp_sessions_.begin();
-                for (auto cur = std::next(oldest_it); cur != udp_sessions_.end(); ++cur) {
-                    if (cur->second && oldest_it->second &&
-                        cur->second->last_activity < oldest_it->second->last_activity) {
-                        oldest_it = cur;
-                    }
+            while (udp_sessions_.size() >= max_udp_sessions && !extra.udp_lru.empty()) {
+                // O(1) eviction of the oldest idle UDP session to bound memory under floods.
+                std::string victim_key = std::move(extra.udp_lru.front());
+                extra.udp_lru.pop_front();
+                extra.udp_lru_pos.erase(victim_key);
+
+                auto vit = udp_sessions_.find(victim_key);
+                if (vit == udp_sessions_.end()) {
+                    continue;
                 }
-                auto victim = oldest_it->second;
-                udp_sessions_.erase(oldest_it);
+                auto victim = vit->second;
+                udp_sessions_.erase(vit);
                 if (victim) {
                     if (victim->upstream_fd >= 0) {
                         udp_by_upstream_fd_.erase(victim->upstream_fd);
@@ -1219,8 +1285,13 @@ void Worker::on_udp_client_readable(ListenerRuntime* lr) {
             }
 
             auto pool = upstreams_ ? upstreams_->get_pool(lr->config.proxy_pass) : nullptr;
-            auto lb_it = balancers_ ? balancers_->find(lr->config.proxy_pass) : balancers_->end();
-            if (!pool || !balancers_ || lb_it == balancers_->end() || !lb_it->second) {
+            if (!pool || !balancers_) {
+                lr->metrics->upstream_errors.fetch_add(1, std::memory_order_relaxed);
+                metrics_->errors_total.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            auto lb_it = balancers_->find(lr->config.proxy_pass);
+            if (lb_it == balancers_->end() || !lb_it->second) {
                 lr->metrics->upstream_errors.fetch_add(1, std::memory_order_relaxed);
                 metrics_->errors_total.fetch_add(1, std::memory_order_relaxed);
                 continue;
@@ -1240,17 +1311,28 @@ void Worker::on_udp_client_readable(ListenerRuntime* lr) {
 
             sockaddr_storage dst_ss{};
             socklen_t dst_len = 0;
-            auto resolved = Endpoint::resolve(backend->endpoint, SOCK_DGRAM);
-            if (!resolved) {
-                backend->record_failure(ctx.now);
-                continue;
+            if (backend->has_resolved_addr) {
+                dst_ss = backend->resolved_addr;
+                dst_len = backend->resolved_len;
+            } else {
+                auto resolved = Endpoint::resolve(backend->endpoint, SOCK_DGRAM);
+                if (!resolved) {
+                    backend->record_failure(ctx.now);
+                    continue;
+                }
+                dst_ss = resolved.value().first;
+                dst_len = resolved.value().second;
             }
-            dst_ss = resolved.value().first;
-            dst_len = resolved.value().second;
 
             int ufd = ::socket(dst_ss.ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
             if (ufd < 0) {
-                backend->record_failure(ctx.now);
+                if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS) {
+                    log_emfile_throttled(errno);
+                } else {
+                    backend->record_failure(ctx.now);
+                }
+                lr->metrics->upstream_errors.fetch_add(1, std::memory_order_relaxed);
+                metrics_->errors_total.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
             if (::connect(ufd, reinterpret_cast<const sockaddr*>(&dst_ss), dst_len) < 0) {
@@ -1286,6 +1368,7 @@ void Worker::on_udp_client_readable(ListenerRuntime* lr) {
 
             udp_sessions_[key] = sess;
             udp_by_upstream_fd_[ufd] = sess;
+            extra.lru_touch(key);
 
             lr->metrics->udp_active_sessions.fetch_add(1, std::memory_order_relaxed);
             lr->metrics->connections_total.fetch_add(1, std::memory_order_relaxed);
@@ -1319,7 +1402,9 @@ void Worker::on_udp_upstream_readable(std::shared_ptr<UdpSession> sess) {
         return;
     }
 
-    std::vector<uint8_t> buf(kUdpDatagramBufSize);
+    thread_local std::vector<uint8_t> buf(kUdpDatagramBufSize);
+    auto& extra = get_worker_extra(this);
+
     while (true) {
         ssize_t n = ::recv(sess->upstream_fd, buf.data(), buf.size(), 0);
         if (n < 0) {
@@ -1332,6 +1417,7 @@ void Worker::on_udp_upstream_readable(std::shared_ptr<UdpSession> sess) {
             break;
         }
         sess->last_activity = SteadyClock::now();
+        extra.lru_touch(sess->key);
         ssize_t sent = ::sendto(sess->lr->listen_fd,
                                 buf.data(),
                                 static_cast<std::size_t>(n),
@@ -1355,6 +1441,7 @@ void Worker::on_udp_upstream_readable(std::shared_ptr<UdpSession> sess) {
 
 void Worker::expire_sessions() {
     const TimePoint now = SteadyClock::now();
+    auto& extra = get_worker_extra(this);
 
     std::vector<std::shared_ptr<TcpConn>> expired_tcp;
     for (const auto& [fd, conn] : tcp_conns_) {
@@ -1362,7 +1449,11 @@ void Worker::expire_sessions() {
         if (!conn || conn->closed || !conn->lr) {
             continue;
         }
-        if (conn->connecting) {
+        if (conn->sni_peeking) {
+            if (now - conn->created_at > conn->lr->config.proxy_connect_timeout) {
+                expired_tcp.push_back(conn);
+            }
+        } else if (conn->connecting) {
             if (now - conn->connect_started_at > conn->lr->config.proxy_connect_timeout) {
                 expired_tcp.push_back(conn);
             }
@@ -1373,14 +1464,40 @@ void Worker::expire_sessions() {
         }
     }
     for (auto& conn : expired_tcp) {
+        if (!conn || conn->closed) {
+            continue;
+        }
         if (conn->connecting) {
+            if (conn->upstream_fd >= 0) {
+                if (conn->upstream_registered) {
+                    loop_.remove_fd(conn->upstream_fd);
+                    conn->upstream_registered = false;
+                }
+                ::close(conn->upstream_fd);
+                conn->upstream_fd = -1;
+            }
+            conn->connecting = false;
+
             if (conn->backend) {
+                conn->backend->active_conns.fetch_sub(1, std::memory_order_relaxed);
                 conn->backend->record_failure(now);
             }
             if (conn->backend_metrics) {
+                conn->backend_metrics->active_connections.fetch_sub(1, std::memory_order_relaxed);
                 conn->backend_metrics->failures_total.fetch_add(1, std::memory_order_relaxed);
                 conn->backend_metrics->connect_errors.fetch_add(1, std::memory_order_relaxed);
                 sync_backend_health_metric(conn->backend, conn->backend_metrics);
+            }
+            const int max_attempts = conn->pool
+                ? std::clamp<int>(static_cast<int>(conn->pool->backends().size()), 1,
+                                    kMaxConnectAttemptsCap)
+                : 1;
+            conn->backend.reset();
+            conn->backend_metrics.reset();
+
+            if (conn->connect_attempts < max_attempts) {
+                connect_upstream(conn, conn->target_upstream);
+                continue;
             }
             conn->lr->metrics->upstream_errors.fetch_add(1, std::memory_order_relaxed);
             metrics_->errors_total.fetch_add(1, std::memory_order_relaxed);
@@ -1400,6 +1517,7 @@ void Worker::expire_sessions() {
     }
     for (auto& sess : expired_udp) {
         udp_sessions_.erase(sess->key);
+        extra.lru_erase(sess->key);
         if (sess->upstream_fd >= 0) {
             udp_by_upstream_fd_.erase(sess->upstream_fd);
             loop_.remove_fd(sess->upstream_fd);
@@ -1419,6 +1537,14 @@ void Worker::expire_sessions() {
 }
 
 void Worker::on_housekeeping() {
+    auto& extra = get_worker_extra(this);
+    if (extra.accept_retry_needed.exchange(false, std::memory_order_acq_rel)) {
+        for (auto& lr : listeners_) {
+            if (lr && lr->listen_fd >= 0 && lr->config.protocol == Protocol::TCP) {
+                on_tcp_accept(lr.get());
+            }
+        }
+    }
     expire_sessions();
 }
 
@@ -1583,15 +1709,113 @@ Result<void> LoadBalancerServer::reload(Config new_config) {
         return {};
     }
 
-    stop_locked();
-    config_ = std::move(new_config);
-    Logger::instance().set_level(config_.global.log_level);
-    Logger::instance().set_json(config_.global.log_json);
-    auto res = start_locked(config_);
-    if (res) {
-        metrics_->reloads_total.fetch_add(1, std::memory_order_relaxed);
+    // Build and start new subsystems BEFORE stopping old ones so SO_REUSEPORT
+    // listeners overlap with zero downtime and failures leave old workers alive.
+    auto new_upstreams = std::make_shared<UpstreamRegistry>();
+    auto new_balancers =
+        std::make_shared<std::unordered_map<std::string, std::shared_ptr<LoadBalancer>>>();
+    auto new_hc = std::make_unique<HealthChecker>();
+
+    for (const auto& ucfg : new_config.upstreams) {
+        auto pool = std::make_shared<UpstreamPool>(ucfg);
+        new_upstreams->add_pool(pool);
+        auto lb = create_load_balancer(*pool);
+        (*new_balancers)[ucfg.name] = std::shared_ptr<LoadBalancer>(std::move(lb));
+        if (ucfg.health_check.enabled) {
+            new_hc->add_pool(pool);
+        }
+        for (const auto& b : pool->backends()) {
+            auto bm = metrics_->get_or_create_backend(pool->name(), b->address_string());
+            sync_backend_health_metric(b, bm);
+        }
     }
-    return res;
+
+    uint32_t num_workers = new_config.global.worker_processes;
+    if (num_workers == 0) {
+        unsigned hw = std::thread::hardware_concurrency();
+        num_workers = hw > 0 ? static_cast<uint32_t>(hw) : 1;
+    }
+
+    std::vector<std::unique_ptr<Worker>> new_workers;
+    new_workers.reserve(num_workers);
+    for (uint32_t i = 0; i < num_workers; ++i) {
+        auto w = std::make_unique<Worker>(i, new_config, new_upstreams, new_balancers, metrics_);
+        auto res = w->start();
+        if (!res) {
+            // Roll back only the failed new workers; old server stays up!
+            for (auto& nw : new_workers) {
+                if (nw) {
+                    nw->stop();
+                }
+            }
+            return res.error();
+        }
+        new_workers.push_back(std::move(w));
+    }
+
+    // Handle admin server: reuse existing listener when address is unchanged.
+    std::unique_ptr<AdminServer> old_admin;
+    const bool same_admin = (config_.global.admin_listen == new_config.global.admin_listen);
+    if (same_admin) {
+        if (admin_server_) {
+            admin_server_->update_upstreams(new_upstreams);
+        }
+    } else if (new_config.global.admin_listen.has_value()) {
+        auto new_admin = std::make_unique<AdminServer>(
+            *new_config.global.admin_listen, metrics_, new_upstreams);
+        auto res = new_admin->start();
+        if (!res) {
+            for (auto& nw : new_workers) {
+                if (nw) {
+                    nw->stop();
+                }
+            }
+            return res.error();
+        }
+        old_admin = std::move(admin_server_);
+        admin_server_ = std::move(new_admin);
+    } else {
+        old_admin = std::move(admin_server_);
+    }
+
+    // Apply logger settings (including log_file).
+    Logger::instance().set_level(new_config.global.log_level);
+    Logger::instance().set_json(new_config.global.log_json);
+    if (new_config.global.log_file != config_.global.log_file) {
+        auto log_res = Logger::instance().set_output_file(new_config.global.log_file);
+        if (!log_res) {
+            log_warn("server", "Failed to reopen log file '" + new_config.global.log_file +
+                                   "': " + log_res.error().message);
+        }
+    }
+
+    new_hc->start();
+
+    // Swap live state atomically under mu_, then stop old subsystems.
+    auto old_hc = std::move(health_checker_);
+    auto old_workers = std::move(workers_);
+
+    config_ = std::move(new_config);
+    upstreams_ = std::move(new_upstreams);
+    balancers_ = std::move(new_balancers);
+    health_checker_ = std::move(new_hc);
+    workers_ = std::move(new_workers);
+
+    metrics_->reloads_total.fetch_add(1, std::memory_order_relaxed);
+
+    if (old_admin) {
+        old_admin->stop();
+    }
+    if (old_hc) {
+        old_hc->stop();
+    }
+    for (auto& ow : old_workers) {
+        if (ow) {
+            ow->stop();
+        }
+    }
+
+    return {};
 }
 
 std::vector<uint16_t> LoadBalancerServer::bound_ports() const {

@@ -1,5 +1,9 @@
 #include "l4lb/config.hpp"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <cctype>
 #include <cerrno>
 #include <cstdint>
@@ -774,10 +778,10 @@ Result<Milliseconds> parse_duration(std::string_view s) {
         return Error("unknown duration unit '" + suffix + "' in '" + std::string(s) + "'");
     }
 
-    constexpr uint64_t kMaxMs = static_cast<uint64_t>(
-        std::numeric_limits<Milliseconds::rep>::max());
-    if (num_res.value() > kMaxMs / mult) {
-        return Error("duration overflow in '" + std::string(s) + "'");
+    constexpr uint64_t kMaxDurationMs = 365ULL * 24ULL * 3600ULL * 1000ULL;
+    if (num_res.value() > kMaxDurationMs / mult) {
+        return Error("duration exceeds maximum allowed value (365d) in '" +
+                     std::string(s) + "'");
     }
 
     return Milliseconds(static_cast<Milliseconds::rep>(num_res.value() * mult));
@@ -827,21 +831,63 @@ Result<std::size_t> parse_size(std::string_view s) {
 // ConfigParser
 // ---------------------------------------------------------------------------
 Result<Config> ConfigParser::parse_file(const std::string& path) {
-    std::ifstream in(path, std::ios::in | std::ios::binary);
-    if (!in.is_open()) {
+    if (path.empty() || path.find('\0') != std::string::npos) {
+        return Error("invalid config file path");
+    }
+
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
         const int err = errno;
         return Error("failed to open config file '" + path + "': " +
                          std::strerror(err),
                      err);
     }
 
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    if (in.bad()) {
-        return Error("failed to read config file '" + path + "'");
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        const int err = errno;
+        ::close(fd);
+        return Error("failed to stat config file '" + path + "': " +
+                         std::strerror(err),
+                     err);
+    }
+    if (!S_ISREG(st.st_mode)) {
+        ::close(fd);
+        return Error("config file '" + path + "' is not a regular file");
     }
 
-    return parse_string(ss.str(), path);
+    constexpr std::size_t kMaxConfigBytes = 16u * 1024u * 1024u;  // 16 MiB
+    if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) > kMaxConfigBytes) {
+        ::close(fd);
+        return Error("config file '" + path + "' exceeds maximum size (16 MiB)");
+    }
+
+    std::string content;
+    content.reserve(static_cast<std::size_t>(st.st_size));
+    char buf[8192];
+    while (true) {
+        const ssize_t n = ::read(fd, buf, sizeof(buf));
+        if (n > 0) {
+            if (content.size() + static_cast<std::size_t>(n) > kMaxConfigBytes) {
+                ::close(fd);
+                return Error("config file '" + path + "' exceeds maximum size (16 MiB)");
+            }
+            content.append(buf, static_cast<std::size_t>(n));
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            const int err = errno;
+            ::close(fd);
+            return Error("failed to read config file '" + path + "': " +
+                             std::strerror(err),
+                         err);
+        }
+    }
+    ::close(fd);
+
+    return parse_string(content, path);
 }
 
 Result<Config> ConfigParser::parse_string(std::string_view content,
@@ -856,9 +902,32 @@ Result<Config> ConfigParser::parse_string(std::string_view content,
     return parser.parse();
 }
 
+namespace {
+
+bool has_control_or_nul(std::string_view sv) noexcept {
+    for (unsigned char c : sv) {
+        if (c < 0x20 || c == 0x7f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
 Result<void> ConfigParser::validate(const Config& cfg) {
+    constexpr uint32_t kMaxWorkers = 1024;
+    constexpr std::size_t kMaxBufferSize = 64u * 1024u * 1024u;  // 64 MB
+
+    if (cfg.global.worker_processes > kMaxWorkers) {
+        return Error("global worker_processes must be <= " +
+                     std::to_string(kMaxWorkers));
+    }
     if (cfg.global.max_connections == 0) {
         return Error("global max_connections must be greater than 0");
+    }
+    if (has_control_or_nul(cfg.global.log_file)) {
+        return Error("global log_file must not contain control or NUL characters");
     }
     if (cfg.global.admin_listen && !cfg.global.admin_listen->valid()) {
         return Error("invalid admin_listen endpoint");
@@ -868,6 +937,9 @@ Result<void> ConfigParser::validate(const Config& cfg) {
     for (const auto& up : cfg.upstreams) {
         if (up.name.empty()) {
             return Error("upstream name cannot be empty");
+        }
+        if (has_control_or_nul(up.name)) {
+            return Error("upstream name must not contain control or NUL characters");
         }
         if (!upstream_names.insert(up.name).second) {
             return Error("duplicate upstream name '" + up.name + "'");
@@ -897,6 +969,10 @@ Result<void> ConfigParser::validate(const Config& cfg) {
                 return Error("upstream '" + up.name +
                              "' health_check timeout must be > 0");
             }
+            if (up.health_check.timeout > up.health_check.interval) {
+                return Error("upstream '" + up.name +
+                             "' health_check timeout must be <= interval");
+            }
             if (up.health_check.rise == 0) {
                 return Error("upstream '" + up.name +
                              "' health_check rise must be > 0");
@@ -914,12 +990,23 @@ Result<void> ConfigParser::validate(const Config& cfg) {
 
     std::set<std::tuple<std::string, uint16_t, int>> seen_listeners;
     for (const auto& lc : cfg.listeners) {
+        if (has_control_or_nul(lc.name)) {
+            return Error("listener name must not contain control or NUL characters");
+        }
+        if (lc.proxy_protocol_accept) {
+            return Error("listener '" + lc.name +
+                         "': proxy_protocol_accept / listen proxy_protocol is not yet supported");
+        }
         if (!lc.listen.valid()) {
             return Error("listener '" + lc.name + "' has invalid listen endpoint '" +
                          lc.listen.to_string() + "'");
         }
+        std::string canonical_host = to_lower(lc.listen.host);
+        if (auto parsed_ip = IpAddress::parse(lc.listen.host)) {
+            canonical_host = parsed_ip->to_string();
+        }
         const auto key = std::make_tuple(
-            lc.listen.host, lc.listen.port, static_cast<int>(lc.protocol));
+            std::move(canonical_host), lc.listen.port, static_cast<int>(lc.protocol));
         if (!seen_listeners.insert(key).second) {
             return Error("duplicate listener on " + lc.listen.to_string() + " (" +
                          std::string(to_string(lc.protocol)) + ")");
@@ -937,6 +1024,10 @@ Result<void> ConfigParser::validate(const Config& cfg) {
             if (route.pattern.empty()) {
                 return Error("listener '" + lc.name + "' has empty sni_route pattern");
             }
+            if (has_control_or_nul(route.pattern)) {
+                return Error("listener '" + lc.name +
+                             "' sni_route pattern must not contain control or NUL characters");
+            }
             if (!upstream_names.contains(route.upstream)) {
                 return Error("listener '" + lc.name + "' sni_route '" + route.pattern +
                              "' references unknown upstream '" + route.upstream + "'");
@@ -951,6 +1042,9 @@ Result<void> ConfigParser::validate(const Config& cfg) {
         }
         if (lc.buffer_size == 0) {
             return Error("listener '" + lc.name + "' buffer_size must be > 0");
+        }
+        if (lc.buffer_size > kMaxBufferSize) {
+            return Error("listener '" + lc.name + "' buffer_size must be <= 64m");
         }
     }
 

@@ -57,6 +57,10 @@ struct Backend {
     // and max_conns.
     [[nodiscard]] bool is_available(TimePoint now = SteadyClock::now()) const noexcept;
 
+    // Read-only variant of is_available() that never consumes the passive
+    // recovery probe slot (safe for /stats and /metrics scraping).
+    [[nodiscard]] bool is_available_readonly(TimePoint now = SteadyClock::now()) const noexcept;
+
     // Record a successful connection/health interaction (resets passive fail counter).
     void record_success() noexcept;
 

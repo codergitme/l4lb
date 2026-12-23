@@ -126,6 +126,44 @@ bool Backend::is_available(TimePoint now) const noexcept {
     return false;
 }
 
+bool Backend::is_available_readonly(TimePoint now) const noexcept {
+    if (administratively_down) {
+        return false;
+    }
+
+    if (!active_healthy.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    if (max_conns > 0) {
+        const int64_t cur = std::max<int64_t>(0, active_conns.load(std::memory_order_acquire));
+        if (cur >= static_cast<int64_t>(max_conns)) {
+            return false;
+        }
+    }
+
+    const BackendHealth h = health();
+    if (h == BackendHealth::Up) {
+        return true;
+    }
+    if (h == BackendHealth::Draining) {
+        return false;
+    }
+
+    if (max_fails == 0) {
+        return true;
+    }
+
+    const int64_t timeout_ns = to_ns(fail_timeout);
+    const int64_t last_ns = last_fail_ns.load(std::memory_order_acquire);
+    if (last_ns > 0 && timeout_ns > 0) {
+        const int64_t now_ns = to_ns(now);
+        return (now_ns - last_ns) >= timeout_ns;
+    }
+
+    return false;
+}
+
 void Backend::record_success() noexcept {
     consecutive_fails.store(0, std::memory_order_release);
     last_fail_ns.store(0, std::memory_order_release);

@@ -1,5 +1,8 @@
 #include "l4lb/logger.hpp"
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -55,6 +58,16 @@ void append_json_escaped(std::string& out, std::string_view sv) {
     }
 }
 
+void append_sanitized_plain(std::string& out, std::string_view sv) {
+    for (unsigned char c : sv) {
+        if (c < 0x20 || c == 0x7f) {
+            out.push_back(' ');
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+}
+
 std::string_view level_upper(LogLevel lvl) noexcept {
     switch (lvl) {
         case LogLevel::Debug: return "DEBUG";
@@ -92,10 +105,23 @@ Result<void> Logger::set_output_file(const std::string& path) {
     } else if (path == "stdout") {
         next = stdout;
     } else {
-        next = std::fopen(path.c_str(), "a");
-        if (next == nullptr) {
+        if (path.find('\0') != std::string::npos) {
+            return Error("log file path contains NUL byte");
+        }
+        const int fd = ::open(path.c_str(),
+                              O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW,
+                              0640);
+        if (fd < 0) {
             const int err = errno;
             return Error("failed to open log file '" + path + "': " +
+                             std::strerror(err),
+                         err);
+        }
+        next = ::fdopen(fd, "a");
+        if (next == nullptr) {
+            const int err = errno;
+            ::close(fd);
+            return Error("failed to open log file stream '" + path + "': " +
                              std::strerror(err),
                          err);
         }
@@ -135,9 +161,9 @@ void Logger::log(LogLevel lvl, std::string_view component, std::string_view mess
         line.append(" [");
         line.append(level_upper(lvl));
         line.append("] [");
-        line.append(component);
+        append_sanitized_plain(line, component);
         line.append("] ");
-        line.append(message);
+        append_sanitized_plain(line, message);
         line.push_back('\n');
     }
 

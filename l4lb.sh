@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # l4lb.sh - Simple CLI helper to build, start backends, manage l4lb, and run checks.
 set -euo pipefail
+umask 077
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD_DIR="$ROOT/build"
 BIN="$BUILD_DIR/l4lb"
 RUN_DIR="$ROOT/.run"
 PID_FILE="$RUN_DIR/l4lb.pid"
+LOCK_FILE="$RUN_DIR/l4lb.lock"
 LOG_FILE="$RUN_DIR/l4lb.log"
 CONF_FILE_STATE="$RUN_DIR/l4lb.conf"
 BACKENDS_PID_FILE="$RUN_DIR/backends.pids"
@@ -14,11 +16,76 @@ DEFAULT_CONF="$ROOT/config/example.conf"
 BACKEND_SCRIPT="$ROOT/demo/backend.py"
 ADMIN_URL="http://127.0.0.1:9090"
 
+assert_not_symlink() {
+    local file="$1"
+    if [[ -L "$file" ]]; then
+        echo "[l4lb] Error: refusing to write to symlink: $file" >&2
+        exit 1
+    fi
+}
+
+assert_not_symlink "$RUN_DIR"
 mkdir -p "$RUN_DIR"
+chmod 700 "$RUN_DIR"
 
 is_running() {
     local pid="$1"
-    [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null
+    [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null
+}
+
+is_l4lb_pid() {
+    local pid="$1"
+    is_running "$pid" || return 1
+    if [[ -r "/proc/$pid/comm" ]]; then
+        local comm
+        comm="$(cat "/proc/$pid/comm" 2>/dev/null || true)"
+        [[ "$comm" == "l4lb" ]] && return 0
+    fi
+    if [[ -r "/proc/$pid/cmdline" ]]; then
+        local cmdline
+        cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+        [[ "$cmdline" == *"$BIN"* || "$cmdline" == *"/l4lb "* ]] && return 0
+    fi
+    return 1
+}
+
+is_demo_backend_pid() {
+    local pid="$1"
+    is_running "$pid" || return 1
+    if [[ -r "/proc/$pid/cmdline" ]]; then
+        local cmdline
+        cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+        [[ "$cmdline" == *"$BACKEND_SCRIPT"* || "$cmdline" == *"demo/backend.py"* ]] && return 0
+    fi
+    return 1
+}
+
+with_lock() {
+    if command -v flock >/dev/null 2>&1; then
+        assert_not_symlink "$LOCK_FILE"
+        local lock_fd
+        exec {lock_fd}>"$LOCK_FILE"
+        flock -x "$lock_fd"
+        "$@"
+        local rc=$?
+        flock -u "$lock_fd" 2>/dev/null || true
+        exec {lock_fd}>&-
+        return "$rc"
+    else
+        "$@"
+    fi
+}
+
+abs_path() {
+    local p="$1"
+    if command -v realpath >/dev/null 2>&1; then
+        realpath "$p"
+    else
+        local dir base
+        dir="$(cd "$(dirname "$p")" && pwd)"
+        base="$(basename "$p")"
+        echo "$dir/$base"
+    fi
 }
 
 read_pid() {
@@ -46,15 +113,15 @@ ensure_built() {
 resolve_config() {
     local input="${1:-$DEFAULT_CONF}"
     if [[ -f "$input" ]]; then
-        echo "$input"
+        abs_path "$input"
         return 0
     fi
     if [[ -f "$ROOT/$input" ]]; then
-        echo "$ROOT/$input"
+        abs_path "$ROOT/$input"
         return 0
     fi
     if [[ -f "$ROOT/config/$input" ]]; then
-        echo "$ROOT/config/$input"
+        abs_path "$ROOT/config/$input"
         return 0
     fi
     echo "[l4lb] Error: config file not found: $input" >&2
@@ -66,7 +133,7 @@ cmd_backends_start() {
     if [[ -f "$BACKENDS_PID_FILE" ]]; then
         local any_alive=0
         while IFS=: read -r name port pid; do
-            if is_running "${pid:-}"; then
+            if is_demo_backend_pid "${pid:-}"; then
                 any_alive=1
             fi
         done < "$BACKENDS_PID_FILE"
@@ -82,6 +149,7 @@ cmd_backends_start() {
         exit 1
     fi
 
+    assert_not_symlink "$BACKENDS_PID_FILE"
     : > "$BACKENDS_PID_FILE"
     local -a specs=(
         "backend-1:19001"
@@ -94,6 +162,7 @@ cmd_backends_start() {
         local name="${spec%%:*}"
         local port="${spec##*:}"
         local log="$RUN_DIR/${name}.log"
+        assert_not_symlink "$log"
         nohup python3 "$BACKEND_SCRIPT" --name "$name" --port "$port" >"$log" 2>&1 &
         local pid=$!
         echo "${name}:${port}:${pid}" >> "$BACKENDS_PID_FILE"
@@ -104,7 +173,7 @@ cmd_backends_start() {
         local name="${spec%%:*}"
         local port="${spec##*:}"
         for _ in $(seq 1 50); do
-            if python3 -c "import socket; s=socket.create_connection(('127.0.0.1', ${port}), 0.1); s.close()" 2>/dev/null; then
+            if python3 -c "import socket, sys; s=socket.create_connection(('127.0.0.1', int(sys.argv[1])), 0.1); s.close()" "$port" 2>/dev/null; then
                 break
             fi
             sleep 0.05
@@ -119,13 +188,13 @@ cmd_backends_stop() {
     fi
 
     while IFS=: read -r name port pid; do
-        if is_running "${pid:-}"; then
+        if is_demo_backend_pid "${pid:-}"; then
             kill "$pid" 2>/dev/null || true
             for _ in $(seq 1 20); do
-                is_running "$pid" || break
+                is_demo_backend_pid "$pid" || break
                 sleep 0.05
             done
-            if is_running "$pid"; then
+            if is_demo_backend_pid "$pid"; then
                 kill -9 "$pid" 2>/dev/null || true
             fi
             echo "[backends] Stopped $name (port $port, pid $pid)"
@@ -141,7 +210,7 @@ cmd_start() {
 
     local existing_pid
     existing_pid="$(read_pid "$PID_FILE" || true)"
-    if is_running "${existing_pid:-}"; then
+    if is_l4lb_pid "${existing_pid:-}"; then
         echo "[l4lb] Already running (pid $existing_pid). Use './l4lb.sh reload' or './l4lb.sh restart'."
         return 0
     fi
@@ -151,13 +220,17 @@ cmd_start() {
     echo "[l4lb] Validating config: $conf"
     "$BIN" -t -c "$conf"
 
+    assert_not_symlink "$LOG_FILE"
+    assert_not_symlink "$PID_FILE"
+    assert_not_symlink "$CONF_FILE_STATE"
+
     nohup "$BIN" -c "$conf" >"$LOG_FILE" 2>&1 &
     local pid=$!
     echo "$pid" > "$PID_FILE"
     echo "$conf" > "$CONF_FILE_STATE"
 
     sleep 0.3
-    if ! is_running "$pid"; then
+    if ! is_l4lb_pid "$pid"; then
         echo "[l4lb] Failed to start. Check logs: $LOG_FILE" >&2
         cat "$LOG_FILE" >&2 || true
         rm -f "$PID_FILE" "$CONF_FILE_STATE"
@@ -171,7 +244,7 @@ cmd_start() {
 cmd_stop() {
     local pid
     pid="$(read_pid "$PID_FILE" || true)"
-    if ! is_running "${pid:-}"; then
+    if ! is_l4lb_pid "${pid:-}"; then
         echo "[l4lb] Not running."
         rm -f "$PID_FILE" "$CONF_FILE_STATE"
         return 0
@@ -180,10 +253,10 @@ cmd_stop() {
     echo "[l4lb] Stopping gracefully (pid $pid)..."
     kill -TERM "$pid" 2>/dev/null || true
     for _ in $(seq 1 50); do
-        is_running "$pid" || break
+        is_l4lb_pid "$pid" || break
         sleep 0.1
     done
-    if is_running "$pid"; then
+    if is_l4lb_pid "$pid"; then
         echo "[l4lb] Force killing (pid $pid)"
         kill -9 "$pid" 2>/dev/null || true
     fi
@@ -194,7 +267,7 @@ cmd_stop() {
 cmd_reload() {
     local pid
     pid="$(read_pid "$PID_FILE" || true)"
-    if ! is_running "${pid:-}"; then
+    if ! is_l4lb_pid "${pid:-}"; then
         echo "[l4lb] Not running. Start it first with './l4lb.sh start'." >&2
         exit 1
     fi
@@ -217,7 +290,7 @@ cmd_status() {
         conf="$(cat "$CONF_FILE_STATE")"
     fi
 
-    if is_running "${pid:-}"; then
+    if is_l4lb_pid "${pid:-}"; then
         echo "l4lb:     RUNNING (pid $pid, config $conf)"
     else
         echo "l4lb:     STOPPED"
@@ -226,7 +299,7 @@ cmd_status() {
     if [[ -f "$BACKENDS_PID_FILE" ]]; then
         echo "backends (local demo):"
         while IFS=: read -r name port bpid; do
-            if is_running "${bpid:-}"; then
+            if is_demo_backend_pid "${bpid:-}"; then
                 echo "  - $name (127.0.0.1:$port, pid $bpid) UP"
             else
                 echo "  - $name (127.0.0.1:$port, pid $bpid) STOPPED"
@@ -237,7 +310,7 @@ cmd_status() {
     local admin_url="$ADMIN_URL"
     if [[ -f "$conf" ]]; then
         local detected
-        detected="$(awk '/^[[:space:]]*admin_listen[[:space:]]+/{gsub(/;/,"",$2); print $2; exit}' "$conf" || true)"
+        detected="$(awk '{sub(/#.*/, ""); if ($1 == "admin_listen" && $2 != "") {gsub(/;/, "", $2); print $2; exit}}' "$conf" || true)"
         if [[ -n "$detected" ]]; then
             admin_url="http://$detected"
         fi
@@ -308,27 +381,32 @@ Examples:
 EOF
 }
 
+cmd_restart() {
+    cmd_stop
+    cmd_start "$@"
+}
+
+cmd_up() {
+    cmd_start "${1:-$DEFAULT_CONF}"
+    echo ""
+    cmd_status
+}
+
 main() {
     local cmd="${1:-help}"
     shift || true
     case "$cmd" in
         build)      cmd_build ;;
-        start)      cmd_start "$@" ;;
-        stop)       cmd_stop ;;
-        restart)    cmd_stop; cmd_start "$@" ;;
-        reload)     cmd_reload ;;
+        start)      with_lock cmd_start "$@" ;;
+        stop)       with_lock cmd_stop ;;
+        restart)    with_lock cmd_restart "$@" ;;
+        reload)     with_lock cmd_reload ;;
         status)     cmd_status ;;
         logs)       cmd_logs ;;
         test)       cmd_test ;;
         demo)       cmd_demo ;;
-        up)
-            cmd_start "${1:-$DEFAULT_CONF}"
-            echo ""
-            cmd_status
-            ;;
-        down)
-            cmd_stop
-            ;;
+        up)         with_lock cmd_up "$@" ;;
+        down)       with_lock cmd_stop ;;
         backends)
             local sub="${1:-help}"
             case "$sub" in

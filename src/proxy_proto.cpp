@@ -65,9 +65,31 @@ inline bool iequals(std::string_view a, std::string_view b) noexcept {
     return true;
 }
 
-inline bool is_valid_sni_char(unsigned char c) noexcept {
-    // Reject NUL, ASCII control characters, whitespace, and DEL.
-    return c > 0x20 && c < 0x7f;
+inline bool is_valid_dns_hostname(const char* data, std::size_t len) noexcept {
+    if (len == 0 || len > 253) {
+        return false;
+    }
+    std::size_t label_len = 0;
+    for (std::size_t i = 0; i < len; ++i) {
+        const unsigned char c = static_cast<unsigned char>(data[i]);
+        if (c == '.') {
+            if (label_len == 0 || label_len > 63) {
+                return false;  // leading dot or empty/overlong label
+            }
+            label_len = 0;
+            continue;
+        }
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '-';
+        if (!ok) {
+            return false;
+        }
+        ++label_len;
+        if (label_len > 63) {
+            return false;
+        }
+    }
+    return label_len > 0;  // reject trailing dot
 }
 
 // Parses the body of a TLS ClientHello handshake message (starting right after
@@ -157,7 +179,8 @@ SniParseResult parse_client_hello_body(const uint8_t* buf, std::size_t end) {
             }
             const std::size_t list_len = read_u16_be(buf + sni_pos);
             sni_pos += 2;
-            if (sni_end - sni_pos < list_len) {
+            if (sni_end - sni_pos != list_len) {
+                // Reject truncated or trailing unparsed bytes inside server_name extension.
                 return {SniParseStatus::NotTls, {}};
             }
             const std::size_t list_end = sni_pos + list_len;
@@ -181,10 +204,8 @@ SniParseResult parse_client_hello_body(const uint8_t* buf, std::size_t end) {
                     seen_host_name = true;
                     if (name_len > 0) {
                         const char* name_ptr = reinterpret_cast<const char*>(buf + sni_pos);
-                        for (std::size_t i = 0; i < name_len; ++i) {
-                            if (!is_valid_sni_char(static_cast<unsigned char>(name_ptr[i]))) {
-                                return {SniParseStatus::NotTls, {}};
-                            }
+                        if (!is_valid_dns_hostname(name_ptr, name_len)) {
+                            return {SniParseStatus::NotTls, {}};
                         }
                         found_server_name.assign(name_ptr, name_len);
                     }

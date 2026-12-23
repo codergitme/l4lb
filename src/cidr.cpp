@@ -122,31 +122,38 @@ bool cidr_matches(const CidrRule& rule, const IpAddress& ip) noexcept {
         return false;
     }
 
+    IpAddress effective_net = rule.network;
     IpAddress effective_ip = ip;
-    if (rule.network.is_ipv4() && ip.is_ipv6() && is_ipv4_mapped(ip)) {
-        effective_ip = unwrap_ipv4_mapped(ip);
+    uint8_t effective_prefix = rule.prefix_len;
+
+    if (effective_net.is_ipv4() && effective_ip.is_ipv6() && is_ipv4_mapped(effective_ip)) {
+        effective_ip = unwrap_ipv4_mapped(effective_ip);
+    } else if (effective_net.is_ipv6() && effective_ip.is_ipv4() &&
+               is_ipv4_mapped(effective_net) && effective_prefix >= 96) {
+        effective_net = unwrap_ipv4_mapped(effective_net);
+        effective_prefix = static_cast<uint8_t>(effective_prefix - 96);
     }
 
-    if (rule.network.family != effective_ip.family) {
+    if (effective_net.family != effective_ip.family) {
         return false;
     }
 
     const std::size_t max_bytes = effective_ip.is_ipv4() ? 4u : 16u;
-    if (rule.prefix_len > max_bytes * 8u) {
+    if (effective_prefix > max_bytes * 8u) {
         return false;
     }
 
-    const std::size_t full_bytes = rule.prefix_len / 8u;
-    const std::size_t rem_bits = rule.prefix_len % 8u;
+    const std::size_t full_bytes = effective_prefix / 8u;
+    const std::size_t rem_bits = effective_prefix % 8u;
 
     if (full_bytes > 0 &&
-        std::memcmp(rule.network.bytes.data(), effective_ip.bytes.data(), full_bytes) != 0) {
+        std::memcmp(effective_net.bytes.data(), effective_ip.bytes.data(), full_bytes) != 0) {
         return false;
     }
 
     if (rem_bits > 0) {
         const uint8_t mask = static_cast<uint8_t>(0xFFu << (8u - rem_bits));
-        if ((rule.network.bytes[full_bytes] & mask) != (effective_ip.bytes[full_bytes] & mask)) {
+        if ((effective_net.bytes[full_bytes] & mask) != (effective_ip.bytes[full_bytes] & mask)) {
             return false;
         }
     }

@@ -146,9 +146,13 @@ private:
 
     void ensure_slots_locked(const std::vector<std::shared_ptr<Backend>>& backends) {
         bool matches = (slots_.size() == backends.size());
-        if (matches && !backends.empty()) {
-            matches = (slots_.front().backend == backends.front().get() &&
-                       slots_.back().backend == backends.back().get());
+        if (matches) {
+            for (std::size_t i = 0; i < backends.size(); ++i) {
+                if (slots_[i].backend != backends[i].get()) {
+                    matches = false;
+                    break;
+                }
+            }
         }
         if (matches) {
             return;
